@@ -1,0 +1,16 @@
+{
+  "name": "web-shell",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node web-shell.js"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
+    "dockerode": "^4.0.2",
+    "express": "^4.19.2",
+    "ws": "^8.18.0"
+  }
+}

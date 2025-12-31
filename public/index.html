@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="color-scheme" content="dark">
+  <title>Web Shell</title>
+  <link rel="stylesheet" href="/vendor/@xterm/xterm/css/xterm.css" />
+  <style>
+    html,
+    body {
+      margin: 5;
+      height: 100%;
+      background: #000;
+      overflow: hidden;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Inter, Arial, sans-serif;
+    }
+
+    #terminal {
+      width: 100%;
+      height: 100%;
+    }
+
+    #echoBtn {
+      position: fixed;
+      bottom: 16px;
+      right: 16px;
+      background: #161618;
+      color: #fff;
+      border: none;
+      border-radius: 0;
+      font-size: 14px;
+      cursor: pointer;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+      transition: filter 0.15s ease;
+      user-select: none;
+      z-index: 1;
+    }
+
+    #echoBtn:hover {
+      filter: brightness(1.1);
+    }
+
+    #echoBtn:active {
+      filter: brightness(0.95);
+    }
+  </style>
+</head>
+
+<body>
+  <div class="nav">
+    <button id="echoBtn">print foo</button>
+  </div>
+  <div id="terminal"></div>
+
+  <script src="/vendor/@xterm/xterm/lib/xterm.js"></script>
+  <script src="/vendor/@xterm/addon-fit/lib/addon-fit.js"></script>
+  <script>
+    document.addEventListener("DOMContentLoaded", () => {
+      // ----- Terminal setup -----
+      const term = new Terminal({
+        cursorBlink: true,
+        convertEol: true,
+        fontSize: 16,
+        fontFamily: 'Fira Code, monospace',
+        theme: { background: '#000', foreground: '#d0d0d0' },
+        scrollback: 2000
+      });
+      const fitAddon = new FitAddon.FitAddon();
+      term.loadAddon(fitAddon);
+      term.open(document.getElementById('terminal'));
+      fitAddon.fit();
+
+      // ----- Globals / helpers -----
+      const HOME_PREFIX = "/home/guest";
+      let ws, dataListener, resizeListener, reconnectKeyListener;
+      let typing = false;
+      let lockUrlFromOsc = false;            // prevent OSC from clobbering initial hash
+      let currentPwd = HOME_PREFIX;          // track PWD from OSC
+
+      function pathFromHash() {
+        const raw = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
+        const decoded = decodeURIComponent(raw).trim();
+        return decoded && decoded.startsWith("/") ? decoded : "";
+      }
+
+      async function typeCommand(cmd, perKeyMs = 55) {
+        if (!ws || ws.readyState !== 1) return;
+        if (typing) return;
+        typing = true;
+        try {
+          term.scrollToBottom();
+          term.focus();
+          for (const ch of cmd) {
+            ws.send(ch);
+            await new Promise(r => setTimeout(r, perKeyMs));
+          }
+          ws.send("\n");
+        } finally {
+          typing = false;
+          setTimeout(() => term.focus(), 50);
+        }
+      }
+
+      async function applyHashCd(animate = true) {
+        if (!ws || ws.readyState !== 1) return;
+        const p = pathFromHash();
+        if (!p) return;
+        const cmd = `cd "${p}"`;
+        if (animate) await typeCommand(cmd, 55);
+        else ws.send(cmd + "\n");
+      }
+
+      // Handle OSC 777;PWD:<path> → update URL + track PWD, and strip from output
+      function handlePwdOscAndStrip(str) {
+        const re = /\x1b\]777;PWD:(.*?)\x07/g;
+        let lastPath = null;
+        const cleaned = str.replace(re, (_, p) => { lastPath = p; return ""; });
+        if (lastPath && !lockUrlFromOsc) {
+          const cleanPath = String(lastPath).replace(/[\r\n#]/g, "");
+          currentPwd = cleanPath;
+          if (location.hash !== "#" + cleanPath) {
+            history.replaceState(null, "", "#" + cleanPath);
+          }
+        } else if (lastPath) {
+          // even if locked, keep currentPwd updated
+          currentPwd = String(lastPath).replace(/[\r\n#]/g, "");
+        }
+        return cleaned;
+      }
+
+      function mediaUrlFromPwdAndName(pwd, name) {
+        if (!name) return null;
+        let raw = name; // already unquoted
+        let abs = raw.startsWith("/") ? raw : (pwd.replace(/\/+$/, "") + "/" + raw);
+        abs = abs.replace(/\/{2,}/g, "/");
+
+        const homePrefix = "/home/guest";
+        let rel;
+        if (abs.startsWith(homePrefix + "/media/")) {
+          rel = abs.slice((homePrefix + "/media/").length);
+        } else {
+          rel = raw.split("/").pop();
+        }
+        const encoded = rel.split("/").map(encodeURIComponent).join("/");
+        return "/media/" + encoded;
+      }
+
+      // ----- WebSocket lifecycle -----
+      function cleanupConnection() {
+        if (dataListener) { dataListener.dispose(); dataListener = null; }
+        if (resizeListener) { window.removeEventListener("resize", resizeListener); resizeListener = null; }
+        if (reconnectKeyListener) { reconnectKeyListener.dispose(); reconnectKeyListener = null; }
+        if (ws) { try { ws.close(); } catch { } ws = null; }
+      }
+
+      function connect() {
+        cleanupConnection();
+        const proto = location.protocol === "https:" ? "wss" : "ws";
+        ws = new WebSocket(proto + "://" + location.host);
+        ws.binaryType = "arraybuffer";
+
+        ws.onopen = () => {
+          fitAddon.fit();
+          ws.send(JSON.stringify({ resize: { cols: term.cols, rows: term.rows } }));
+          term.focus();
+
+          const current = pathFromHash();
+          if (!current) {
+            // bare / → set hash to home, do NOT cd
+            history.replaceState(null, "", "#" + HOME_PREFIX);
+          } else {
+            // hash present → run single animated cd, and avoid OSC clobber
+            lockUrlFromOsc = true;
+            setTimeout(() => {
+              applyHashCd(true).finally(() => {
+                lockUrlFromOsc = false;
+                term.focus();
+              });
+            }, 600);
+          }
+        };
+
+        ws.onmessage = (ev) => {
+          const bytes = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data)
+            : new TextEncoder().encode(String(ev.data));
+          let str = new TextDecoder().decode(bytes);
+          str = handlePwdOscAndStrip(str);
+          term.write(str);
+        };
+
+        ws.onclose = (ev) => {
+          term.writeln("\r\n[Connection closed]");
+          if (ev.code === 1013) term.writeln("\x1b[31mServer is busy. Please try again later.\x1b[0m");
+          term.writeln("Press R to reconnect...\r\n");
+          reconnectKeyListener = term.onKey(e => {
+            if (e.key.toLowerCase() === "r") { reconnectKeyListener.dispose(); connect(); }
+          });
+        };
+
+        dataListener = term.onData(d => { if (ws && ws.readyState === 1) ws.send(d); });
+
+        resizeListener = () => {
+          fitAddon.fit();
+          if (ws && ws.readyState === 1) {
+            ws.send(JSON.stringify({ resize: { cols: term.cols, rows: term.rows } }));
+          }
+        };
+        window.addEventListener("resize", resizeListener);
+      }
+      connect();
+
+      // React to manual URL hash changes → single cd "/full/path"
+      window.addEventListener("hashchange", () => {
+        if (!ws || ws.readyState !== 1) return;
+        const p = pathFromHash();
+        if (!p) return;
+        applyHashCd(true).then(() => term.focus());
+      });
+
+      // =========================
+      // Overlay window + openers (your existing code is fine)
+      // =========================
+      function makeOverlay() {
+        const wrap = document.createElement("div");
+        wrap.style.cssText = `
+      position:fixed; width:560px; height:315px;
+      background:#0b0b0c; border:1px solid #222;
+      box-shadow:0 8px 24px rgba(0,0,0,.45);
+      display:none; overflow:hidden; z-index:9999;
+    `;
+        const bar = document.createElement("div");
+        bar.style.cssText = `
+      height:32px; background:#161618; color:#fff;
+      font:12px/32px system-ui, sans-serif;
+      padding:0 10px; cursor:move; user-select:none;
+      display:flex; align-items:center; justify-content:space-between;
+    `;
+        const title = document.createElement("span");
+        const close = document.createElement("button");
+        close.textContent = "✕";
+        close.style.cssText = "background:none;border:0;color:#fff;cursor:pointer;font-size:14px;";
+        const contentBox = document.createElement("div");
+        contentBox.style.cssText = "width:100%;height:calc(100% - 32px);background:#000;display:flex;align-items:center;justify-content:center;";
+        bar.append(title, close);
+        wrap.append(bar, contentBox);
+        document.body.appendChild(wrap);
+
+        let everShown = false;
+        function center() {
+          const r = wrap.getBoundingClientRect();
+          const left = Math.max(16, Math.round((window.innerWidth - r.width) / 2));
+          const top = Math.max(16, Math.round((window.innerHeight - r.height) / 2));
+          wrap.style.left = left + "px";
+          wrap.style.top = top + "px";
+          wrap.style.right = "unset";
+          wrap.style.bottom = "unset";
+        }
+
+        let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+        bar.addEventListener("mousedown", e => {
+          dragging = true; sx = e.clientX; sy = e.clientY;
+          const r = wrap.getBoundingClientRect(); ox = r.left; oy = r.top;
+          e.preventDefault();
+        });
+        window.addEventListener("mousemove", e => {
+          if (!dragging) return;
+          wrap.style.left = (ox + (e.clientX - sx)) + "px";
+          wrap.style.top = (oy + (e.clientY - sy)) + "px";
+          wrap.style.right = "unset"; wrap.style.bottom = "unset";
+        });
+        window.addEventListener("mouseup", () => { dragging = false; });
+
+        close.addEventListener("click", () => {
+          const vid = contentBox.querySelector("video"); if (vid) { vid.pause(); vid.removeAttribute("src"); vid.load(); }
+          const img = contentBox.querySelector("img"); if (img) { img.removeAttribute("src"); }
+          wrap.style.display = "none";
+          term.focus();
+        });
+
+        const HANDLE_SIZE = 20, MIN_W = 240, MIN_H = 160;
+        const positions = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'];
+        const cursors = { n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize', ne: 'nesw-resize', nw: 'nwse-resize', se: 'nwse-resize', sw: 'nesw-resize' };
+        function makeHandle(pos) {
+          const el = document.createElement('div');
+          el.dataset.pos = pos; el.style.position = 'absolute'; el.style.background = 'transparent'; el.style.zIndex = 10000;
+          el.style.cursor = cursors[pos];
+          const offset = -HANDLE_SIZE / 2 + 'px', size = HANDLE_SIZE + 'px';
+          if (pos.includes('n')) { el.style.top = offset; el.style.height = size; }
+          if (pos.includes('s')) { el.style.bottom = offset; el.style.height = size; }
+          if (pos.includes('w')) { el.style.left = offset; el.style.width = size; }
+          if (pos.includes('e')) { el.style.right = offset; el.style.width = size; }
+          if (pos === 'n' || pos === 's') { el.style.left = 0; el.style.right = 0; }
+          if (pos === 'e' || pos === 'w') { el.style.top = 0; el.style.bottom = 0; }
+          wrap.appendChild(el); return el;
+        }
+        const handles = positions.map(makeHandle);
+        let resizing = false, startX = 0, startY = 0, startRect, dir;
+        function startResize(e) {
+          resizing = true; startX = e.clientX; startY = e.clientY;
+          startRect = wrap.getBoundingClientRect(); dir = e.currentTarget.dataset.pos;
+          document.body.style.cursor = e.currentTarget.style.cursor; document.body.style.userSelect = 'none';
+          e.preventDefault(); e.stopPropagation();
+        }
+        function doResize(e) {
+          if (!resizing) return; const dx = e.clientX - startX, dy = e.clientY - startY;
+          let { left, top, width, height } = startRect;
+          if (dir.includes('e')) width = Math.max(MIN_W, startRect.width + dx);
+          if (dir.includes('s')) height = Math.max(MIN_H, startRect.height + dy);
+          if (dir.includes('w')) { width = Math.max(MIN_W, startRect.width - dx); left = startRect.left + dx; }
+          if (dir.includes('n')) { height = Math.max(MIN_H, startRect.height - dy); top = startRect.top + dy; }
+          wrap.style.left = left + 'px'; wrap.style.top = top + 'px';
+          wrap.style.width = width + 'px'; wrap.style.height = height + 'px';
+          wrap.style.right = 'unset'; wrap.style.bottom = 'unset';
+        }
+        function stopResize() { if (!resizing) return; resizing = false; document.body.style.cursor = ''; document.body.style.userSelect = ''; }
+        handles.forEach(h => h.addEventListener('mousedown', startResize));
+        window.addEventListener('mousemove', doResize);
+        window.addEventListener('mouseup', stopResize);
+
+        return { contentBox, setTitle: (t) => title.textContent = t, show: () => { wrap.style.display = "block"; if (!everShown) { center(); everShown = true; } } };
+      }
+      const overlay = makeOverlay();
+
+      function openVideo(name, url) {
+        overlay.contentBox.innerHTML = "";
+        const v = document.createElement("video");
+        v.controls = true; v.playsInline = true; v.loop = true;
+        v.style.cssText = "max-width:100%;max-height:100%;display:block;background:#000;";
+        v.src = url;
+        overlay.contentBox.appendChild(v);
+        overlay.setTitle(name);
+        overlay.show();
+        v.play().catch(() => { });
+      }
+      function openImage(name, url) {
+        overlay.contentBox.innerHTML = "";
+        const img = document.createElement("img");
+        img.alt = name;
+        img.style.cssText = "max-width:100%;max-height:100%;object-fit:contain;display:block;background:#000;";
+        img.src = url;
+        overlay.contentBox.appendChild(img);
+        overlay.setTitle(name);
+        overlay.show();
+      }
+
+      // Linkify media names printed by ls
+      const BASE_PATH = "/media";
+      const mediaRegex = /\b[0-9A-Za-z._-]+\.(mp4|webm|png|jpe?g|gif|webp)\b/gi;
+      term.registerLinkProvider({
+        provideLinks(y, cb) {
+          const line = term.buffer.active.getLine(y - 1);
+          if (!line) return cb([]);
+          const text = line.translateToString(true);
+          const links = []; let m;
+          while ((m = mediaRegex.exec(text)) !== null) {
+            const name = m[0];
+            const startX = m.index + 1, endX = startX + name.length;
+            const range = { start: { x: startX, y }, end: { x: endX, y } };
+            const ext = name.split(".").pop().toLowerCase();
+            const isVideo = (ext === "mp4" || ext === "webm");
+            const url = `${BASE_PATH}/${encodeURIComponent(name)}`;
+            links.push({ text: name, range, activate: () => isVideo ? openVideo(name, url) : openImage(name, url) });
+          }
+          cb(links);
+        }
+      });
+      const echoBtn = document.getElementById("echoBtn");
+      if (echoBtn) {
+        echoBtn.addEventListener("click", async (e) => {
+          e.preventDefault(); e.stopPropagation();
+          await typeCommand("echo foo");
+        });
+      }
+
+    });
+  </script>
+
+</body>
+
+</html>
